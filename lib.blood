@@ -1,0 +1,341 @@
+namespace seq
+
+// Blood Sequencer: a tiny stereo synth/sequencer DSP core.
+// Pattern layout: 6 lanes x 16 steps = 96 bytes.
+//   lane 0 kick, 1 snare, 2 hat (1=closed, 2=open),
+//   lane 3 bass (0=off, 1..8 = scale degree),
+//   lane 4 chord stab, 5 lead (0=off, 1..8 = scale degree)
+// Output is interleaved stereo f32.
+
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn degree_semitones(degree: u8, major: bool) -> f32 {
+    if major {
+        // Major pentatonic, for the bouncy platformer mode.
+        match degree {
+            1 => 0.0,
+            2 => 2.0,
+            3 => 4.0,
+            4 => 7.0,
+            5 => 9.0,
+            6 => 12.0,
+            7 => 14.0,
+            8 => 16.0,
+            _ => 0.0,
+        }
+    } else {
+        match degree {
+            1 => 0.0,
+            2 => 3.0,
+            3 => 5.0,
+            4 => 7.0,
+            5 => 10.0,
+            6 => 12.0,
+            7 => 15.0,
+            8 => 17.0,
+            _ => 0.0,
+        }
+    }
+}
+
+priv fn midi_freq(midi: f32) -> f32 {
+    440.0 * std.f32.pow(2.0, (midi - 69.0) / 12.0)
+}
+
+priv fn saw(phase: f32) -> f32 {
+    2.0 * (phase - std.f32.floor(phase)) - 1.0
+}
+
+priv fn tri(phase: f32) -> f32 {
+    let p: f32 = phase - std.f32.floor(phase)
+    if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }
+}
+
+@overflow(wrap)
+priv fn next_noise(mut state: u32) -> f32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    (state >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+priv fn cell(pattern: [u8], lane: u64, step: u64) -> u8 {
+    let idx: u64 = lane * 16 + step
+    if idx < pattern.len() { pattern[idx] } else { 0 }
+}
+
+@export("render")
+pub fn render(
+    mut out: [f32],
+    pattern: [u8],
+    sample_rate: u32,
+    bpm: f32,
+    bars: u32,
+    swing: f32,
+    cutoff_hz: f32,
+    resonance: f32,
+    drive: f32,
+    delay_mix: f32,
+    mode: u32,
+    seed: u32,
+) -> u32 {
+    let sr: f32 = sample_rate.to_f32()
+    let safe_bpm: f32 = clampf(bpm, 40.0, 240.0)
+    let step_samples: f32 = sr * 60.0 / safe_bpm / 4.0
+    let total_steps: u64 = bars.to_u64() * 16
+    let wanted_frames: u64 = (step_samples * total_steps.to_f32()).to_u64()
+    let capacity_frames: u64 = out.len() / 2
+    let frames: u64 = if wanted_frames < capacity_frames { wanted_frames } else { capacity_frames }
+    let swing_amt: f32 = clampf(swing, 0.0, 0.6)
+    let cutoff: f32 = clampf(cutoff_hz, 80.0, 14000.0)
+    let reso: f32 = clampf(resonance, 0.0, 0.92)
+    let drive_amt: f32 = clampf(drive, 1.0, 12.0)
+    let delay_amt: f32 = clampf(delay_mix, 0.0, 0.85)
+
+    // Stereo feedback delay, dotted-eighth.
+    let delay_len: u64 = (step_samples * 3.0).to_u64() + 1
+    let delay_buf: Vec<f32> = Vec.filled(delay_len * 2, 0.0)
+    let delay_idx: u64 = 0
+
+    // A tiny Schroeder-ish reverb: four feedback combs per channel would
+    // need eight buffers; two detuned combs per channel is enough here.
+    let verb_len: u64 = (sr * 0.11).to_u64() + 1
+    let verb_l: Vec<f32> = Vec.filled(verb_len, 0.0)
+    let verb_r: Vec<f32> = Vec.filled(verb_len + 173, 0.0)
+    let verb_idx: u64 = 0
+
+    let rng: u32 = if seed == 0 { 2463534242 } else { seed }
+    let prev_noise: f32 = 0.0
+
+    // Voice state. Ages in samples; a huge age means inactive.
+    let kick_age: u64 = 1000000000
+    let kick_phase: f32 = 0.0
+    let snare_age: u64 = 1000000000
+    let snare_phase: f32 = 0.0
+    let hat_age: u64 = 1000000000
+    let hat_open: bool = false
+    let bass_age: u64 = 1000000000
+    let bass_phase: f32 = 0.0
+    let bass_freq: f32 = 55.0
+    let lead_age: u64 = 1000000000
+    let lead_phase: f32 = 0.0
+    let lead_freq: f32 = 440.0
+    let chord_age: u64 = 1000000000
+    let chord_phase_a: f32 = 0.0
+    let chord_phase_b: f32 = 0.0
+    let chord_phase_c: f32 = 0.0
+    let chord_freq_a: f32 = 220.0
+    let chord_freq_b: f32 = 261.63
+    let chord_freq_c: f32 = 329.63
+    let chord_minor: bool = true
+
+    // Two-pole resonant lowpass state (bass + chord + lead bus).
+    let lp1: f32 = 0.0
+    let lp2: f32 = 0.0
+    let hp_state: f32 = 0.0
+
+    let next_step: u64 = 0
+    let next_event: u64 = 0
+
+    let i: u64 = 0
+    while i < frames {
+        // Trigger sequencer steps (with swing on odd 16ths).
+        while next_step < total_steps && next_event <= i {
+            let step_in_bar: u64 = next_step % 16
+            let bar: u64 = next_step / 16
+            let c0: u8 = cell(pattern, 0, step_in_bar)
+            let c1: u8 = cell(pattern, 1, step_in_bar)
+            let c2: u8 = cell(pattern, 2, step_in_bar)
+            let c3: u8 = cell(pattern, 3, step_in_bar)
+            let c4: u8 = cell(pattern, 4, step_in_bar)
+            let c5: u8 = cell(pattern, 5, step_in_bar)
+            // Mode 0: Am - F - C - G. Mode 1: C - G - Am - F,
+            // a brighter platformer progression. Roots as MIDI notes.
+            let major: bool = mode == 1
+            let root_midi: f32 = if major {
+                match bar % 4 {
+                    0 => 48.0,
+                    1 => 43.0,
+                    2 => 45.0,
+                    _ => 41.0,
+                }
+            } else {
+                match bar % 4 {
+                    0 => 45.0,
+                    1 => 41.0,
+                    2 => 48.0,
+                    _ => 43.0,
+                }
+            }
+            chord_minor = if major { bar % 4 == 2 } else { bar % 4 == 0 }
+
+            if c0 > 0 {
+                kick_age = 0
+                kick_phase = 0.0
+            }
+            if c1 > 0 {
+                snare_age = 0
+                snare_phase = 0.0
+            }
+            if c2 > 0 {
+                hat_age = 0
+                hat_open = c2 >= 2
+            }
+            if c3 > 0 {
+                bass_age = 0
+                bass_freq = midi_freq(root_midi - 12.0 + degree_semitones(c3, major))
+            }
+            if c4 > 0 {
+                chord_age = 0
+                chord_freq_a = midi_freq(root_midi + 12.0)
+                chord_freq_b = midi_freq(root_midi + 12.0 + if chord_minor { 3.0 } else { 4.0 })
+                chord_freq_c = midi_freq(root_midi + 19.0)
+            }
+            if c5 > 0 {
+                lead_age = 0
+                lead_freq = midi_freq(if major { 72.0 + degree_semitones(c5, true) } else { root_midi + 24.0 + degree_semitones(c5, false) })
+            }
+
+            next_step += 1
+            if next_step < total_steps {
+                let base: f32 = step_samples * next_step.to_f32()
+                let swung: f32 = if next_step % 2 == 1 { base + swing_amt * step_samples } else { base }
+                next_event = swung.to_u64()
+            }
+        }
+
+        let noise: f32 = next_noise(mut rng)
+        let noise_hp: f32 = noise - prev_noise * 0.72
+        prev_noise = noise
+
+        // Kick: pitch-enveloped sine + click.
+        let kick: f32 = if kick_age < sample_rate.to_u64() / 2 {
+            let t: f32 = kick_age.to_f32() / sr
+            let freq: f32 = 43.0 + 112.0 * std.f32.exp(-t * 34.0)
+            kick_phase += freq / sr
+            let body: f32 = std.f32.sin(kick_phase * std.f32.TAU) * std.f32.exp(-t * 8.5)
+            let click: f32 = if kick_age < 160 { noise_hp * 0.25 * (1.0 - kick_age.to_f32() / 160.0) } else { 0.0 }
+            body * 0.95 + click
+        } else { 0.0 }
+        kick_age += 1
+
+        // Snare: noise burst + 190 Hz body.
+        let snare: f32 = if snare_age < sample_rate.to_u64() / 3 {
+            let t: f32 = snare_age.to_f32() / sr
+            snare_phase += 190.0 / sr
+            let body: f32 = std.f32.sin(snare_phase * std.f32.TAU) * std.f32.exp(-t * 26.0) * 0.45
+            body + noise_hp * std.f32.exp(-t * 15.0) * 0.55
+        } else { 0.0 }
+        snare_age += 1
+
+        // Hat: highpassed noise, short or open.
+        let hat: f32 = if hat_age < sample_rate.to_u64() / 2 {
+            let t: f32 = hat_age.to_f32() / sr
+            let decay: f32 = if hat_open { 9.0 } else { 55.0 }
+            noise_hp * std.f32.exp(-t * decay) * 0.32
+        } else { 0.0 }
+        hat_age += 1
+
+        // Bass: saw + sub sine, gated envelope.
+        let bass: f32 = if bass_age < (step_samples * 1.8).to_u64() {
+            let t: f32 = bass_age.to_f32() / sr
+            bass_phase += bass_freq / sr
+            let env: f32 = std.f32.exp(-t * if mode == 1 { 8.0 } else { 5.5 })
+            if mode == 1 {
+                (tri(bass_phase) * 0.72 + std.f32.sin(bass_phase * std.f32.TAU) * 0.34) * env
+            } else {
+                (saw(bass_phase) * 0.55 + std.f32.sin(bass_phase * std.f32.TAU) * 0.45) * env
+            }
+        } else { 0.0 }
+        bass_age += 1
+
+        // Lead: detuned triangle/saw pluck with a little vibrato.
+        let lead: f32 = if lead_age < (step_samples * 3.0).to_u64() {
+            let t: f32 = lead_age.to_f32() / sr
+            let vib: f32 = 1.0 + 0.004 * std.f32.sin(t * 34.0)
+            lead_phase += lead_freq * vib / sr
+            let env: f32 = std.f32.exp(-t * if mode == 1 { 6.5 } else { 4.2 })
+            if mode == 1 {
+                // Clipped triangle reads as a cheerful square-wave lead.
+                (clampf(tri(lead_phase) * 2.4, -1.0, 1.0) * 0.52 + tri(lead_phase * 2.0) * 0.14) * env
+            } else {
+                (tri(lead_phase) * 0.6 + saw(lead_phase * 1.003) * 0.25) * env
+            }
+        } else { 0.0 }
+        lead_age += 1
+
+        // Chord stab: three detuned saws.
+        let chord: f32 = if chord_age < (step_samples * 3.5).to_u64() {
+            let t: f32 = chord_age.to_f32() / sr
+            chord_phase_a += chord_freq_a / sr
+            chord_phase_b += chord_freq_b / sr
+            chord_phase_c += chord_freq_c / sr
+            let env: f32 = std.f32.exp(-t * 3.4)
+            (saw(chord_phase_a) + saw(chord_phase_b * 1.002) + saw(chord_phase_c * 0.998)) * 0.22 * env
+        } else { 0.0 }
+        chord_age += 1
+
+        // Synth bus through a resonant two-pole lowpass. Cutoff opens
+        // briefly after each bass trigger.
+        let bass_t: f32 = bass_age.to_f32() / sr
+        let env_open: f32 = std.f32.exp(-bass_t * 9.0)
+        let fc: f32 = clampf(cutoff * (0.35 + 1.8 * env_open), 60.0, sr * 0.42)
+        let g: f32 = 1.0 - std.f32.exp(-std.f32.TAU * fc / sr)
+        let synth_in: f32 = bass * 0.85 + chord * 0.8 + lead * 0.55
+        lp1 += g * (synth_in - lp1 + reso * (lp1 - lp2))
+        lp2 += g * (lp1 - lp2)
+        let synth: f32 = lp2
+
+        // Gentle highpass to keep the low end honest.
+        hp_state += 0.002 * (synth - hp_state)
+        let synth_hp: f32 = synth - hp_state
+
+        let dry_l: f32 = kick * 0.72 + snare * 0.52 + hat * 0.34 + synth_hp * 0.78
+        let dry_r: f32 = kick * 0.72 + snare * 0.52 + hat * 0.5 + synth_hp * 0.75 + lead * 0.05
+
+        // Feedback delay.
+        let d_l: f32 = delay_buf[delay_idx * 2]
+        let d_r: f32 = delay_buf[delay_idx * 2 + 1]
+        delay_buf[delay_idx * 2] = dry_l + d_r * 0.36
+        delay_buf[delay_idx * 2 + 1] = dry_r + d_l * 0.36
+        delay_idx += 1
+        if delay_idx >= delay_len { delay_idx = 0 }
+
+        // Reverb combs fed from the delay/dry mix.
+        let v_in_l: f32 = dry_l * 0.35 + d_l * 0.25
+        let v_in_r: f32 = dry_r * 0.35 + d_r * 0.25
+        let v_l: f32 = verb_l[verb_idx % verb_len]
+        let v_r: f32 = verb_r[verb_idx % (verb_len + 173)]
+        verb_l[verb_idx % verb_len] = v_in_l + v_l * 0.62
+        verb_r[verb_idx % (verb_len + 173)] = v_in_r + v_r * 0.62
+        verb_idx += 1
+
+        let wet_l: f32 = dry_l + d_l * delay_amt + v_l * 0.22
+        let wet_r: f32 = dry_r + d_r * delay_amt + v_r * 0.22
+
+        out[i * 2] = std.f32.tanh(wet_l * drive_amt) * 0.58
+        out[i * 2 + 1] = std.f32.tanh(wet_r * drive_amt) * 0.58
+        i += 1
+    }
+    frames.to_u32()
+}
+
+test "renders non-silent stereo" {
+    let pattern: Vec<u8> = Vec.filled(96, 0)
+    pattern[0] = 1
+    pattern[48] = 1
+    let out: Vec<f32> = Vec.filled(96000 * 2, 0.0)
+    let frames: u32 = render(mut out, pattern, 48000, 120.0, 1, 0.0, 1800.0, 0.4, 2.0, 0.3, 0, 12345)
+    assert frames > 90000
+    let peak: f32 = 0.0
+    let j: u64 = 0
+    while j < out.len() {
+        let a: f32 = std.f32.abs(out[j])
+        if a > peak { peak = a }
+        j += 1
+    }
+    assert peak > 0.1
+    assert peak <= 0.59
+}

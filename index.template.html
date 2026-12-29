@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Sequencer</title>
+<style>
+  :root{
+    --bg:#0d0a0f; --panel:#17121d; --panel2:#201827; --text:#f5eef7; --muted:#b9a8c2;
+    --border:#382a45; --accent:#e63b4e; --accent2:#ffb454; --good:#62d6a4;
+    --hatch-widget-bg:var(--bg); --hatch-widget-surface:var(--panel);
+    --hatch-widget-surface-muted:var(--panel2); --hatch-widget-text:var(--text);
+    --hatch-widget-muted:var(--muted); --hatch-widget-border:var(--border);
+    --hatch-widget-accent:var(--accent); --hatch-widget-on-accent:#fff;
+  }
+  html[data-theme="light"]{--bg:#f6f0f7;--panel:#ffffff;--panel2:#f1e8f5;--text:#241626;--muted:#6d5a76;--border:#d9c8e2}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1000px 600px at 20% -10%,#3a1220 0,transparent 55%),radial-gradient(900px 500px at 110% 0,#1d2b4d 0,transparent 50%),var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 44px}
+  header{display:flex;justify-content:space-between;gap:20px;align-items:flex-end;flex-wrap:wrap}
+  h1{font-size:clamp(34px,6vw,64px);line-height:.95;margin:0;letter-spacing:-.04em}
+  h1 span{color:var(--accent)}
+  .sub{color:var(--muted);max-width:680px;line-height:1.5;margin:12px 0 0}
+  .badge{border:1px solid var(--border);background:rgba(23,18,29,.82);border-radius:999px;padding:9px 13px;color:var(--muted);font-size:13px;white-space:nowrap}
+  .badge b{color:var(--text)}
+  .panel{background:linear-gradient(180deg,rgba(32,24,39,.92),rgba(23,18,29,.94));border:1px solid var(--border);border-radius:22px;padding:18px;margin-top:20px;box-shadow:0 24px 70px rgba(0,0,0,.35)}
+  .transport{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  button{appearance:none;border:1px solid var(--border);background:var(--panel2);color:var(--text);border-radius:999px;padding:10px 15px;font:inherit;font-weight:650;cursor:pointer}
+  button:hover{border-color:#5a4370;transform:translateY(-1px)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:white;min-width:118px}
+  button.active{background:var(--accent2);border-color:var(--accent2);color:#241505}
+  .stats{margin-left:auto;color:var(--muted);font-size:13px;line-height:1.45;text-align:right}
+  .stats b{color:var(--good);font-variant-numeric:tabular-nums}
+  canvas{width:100%;height:104px;display:block;margin-top:16px;background:#0a0710;border:1px solid var(--border);border-radius:16px}
+  .grid{margin-top:18px;display:grid;gap:8px;overflow-x:auto;padding-bottom:4px}
+  .row{display:grid;grid-template-columns:86px repeat(16,minmax(34px,1fr));gap:6px;align-items:center;min-width:760px}
+  .lane{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);font-weight:750}
+  .cell{height:42px;border-radius:11px;border:1px solid #33263f;background:#120d18;color:#fff;font-size:12px;font-weight:800;padding:0;position:relative}
+  .cell:nth-child(4n+2){border-color:#4a355c}
+  .cell.on{color:#160a0d}
+  .cell.playing{outline:2px solid #fff;outline-offset:1px}
+  .cell[data-lane="0"].on{background:#e63b4e}.cell[data-lane="1"].on{background:#ff8a5b}
+  .cell[data-lane="2"].on{background:#ffd166}.cell[data-lane="3"].on{background:#62d6a4}
+  .cell[data-lane="4"].on{background:#7aa7ff}.cell[data-lane="5"].on{background:#d48cff}
+  .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:20px}
+  label{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:750;display:grid;gap:8px}
+  label output{color:var(--text);letter-spacing:0;text-transform:none;font-size:14px}
+  input[type=range]{width:100%;accent-color:var(--accent)}
+  .note{color:var(--muted);line-height:1.55;font-size:14px;margin:16px 2px 0}
+  code{color:#ffd7dc;background:#24131d;padding:1px 5px;border-radius:5px}
+  @media(max-width:640px){.stats{text-align:left;margin-left:0}.wrap{padding:20px 12px 32px}.panel{padding:14px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Blood <span>Sequencer</span></h1>
+      <p class="sub">A 16-step drum machine and synth whose entire DSP core — oscillators, envelopes, resonant filter, feedback delay, reverb and soft clipping — is written in Blood and compiled to WebAssembly. JavaScript only draws the grid and plays the rendered buffer.</p>
+    </div>
+    <div class="badge">Blood 0.0.26 · Wasm <b id="wasmSize">21 KB</b> · package <b>caps: []</b></div>
+  </header>
+
+  <section class="panel">
+    <div class="transport">
+      <button id="play" class="primary">Play</button>
+      <button data-preset="mario" class="preset active">Mario-esque</button>
+      <button data-preset="house" class="preset">House</button>
+      <button data-preset="broken" class="preset">Broken</button>
+      <button data-preset="ambient" class="preset">Ambient</button>
+      <button id="random">Randomize</button>
+      <button id="clear">Clear</button>
+      <button id="bench">Render 64 bars</button>
+      <button id="wav">Download WAV</button>
+      <div class="stats" id="stats">Loading Blood Wasm…</div>
+    </div>
+
+    <canvas id="wave" width="1080" height="220" aria-label="Rendered waveform"></canvas>
+    <div class="grid" id="grid" aria-label="Step sequencer grid"></div>
+
+    <div class="controls">
+      <label>Tempo <output id="bpmOut"></output><input id="bpm" type="range" min="82" max="142" step="1" value="138"></label>
+      <label>Swing <output id="swingOut"></output><input id="swing" type="range" min="0" max="0.45" step="0.01" value="0.04"></label>
+      <label>Cutoff <output id="cutoffOut"></output><input id="cutoff" type="range" min="0" max="1" step="0.01" value="0.72"></label>
+      <label>Resonance <output id="resoOut"></output><input id="reso" type="range" min="0" max="0.9" step="0.01" value="0.25"></label>
+      <label>Drive <output id="driveOut"></output><input id="drive" type="range" min="1" max="6" step="0.1" value="1.2"></label>
+      <label>Delay <output id="delayOut"></output><input id="delay" type="range" min="0" max="0.8" step="0.01" value="0.18"></label>
+    </div>
+
+    <p class="note">Click drum cells to toggle. Hat cycles closed → open → off. Bass and lead cells cycle through scale degrees 1–8; right-click clears a cell. The Mario-esque default loops C–G–Am–F in C major; the other presets use Am–F–C–G. Every edit re-renders four stereo bars in Blood and reports how fast it did it.</p>
+  </section>
+</div>
+
+<script>
+const WASM_B64 = "__WASM_B64__";
+const LANES = ["Kick","Snare","Hat","Bass","Chord","Lead"];
+const PRESETS = {
+  mario: [
+    [1,0,0,0,1,0,0,0,1,0,0,1,0,0,0,0],
+    [0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0],
+    [1,0,1,0,1,0,1,0,1,0,1,0,1,0,2,0],
+    [1,0,6,0,1,0,6,0,4,0,6,0,5,0,6,0],
+    [1,0,0,1,0,0,1,0,1,0,0,1,0,0,0,0],
+    [3,0,4,0,6,0,5,4,3,0,2,3,4,0,0,0]
+  ],
+  house: [
+    [1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0],
+    [0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0],
+    [1,0,1,0,1,0,1,0,1,0,1,0,1,0,2,0],
+    [1,0,1,0,4,0,1,0,1,0,5,0,4,0,3,0],
+    [1,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0],
+    [0,0,6,0,0,5,0,4,0,0,6,0,8,0,7,5]
+  ],
+  broken: [
+    [1,0,0,1,0,0,1,0,0,1,0,0,1,0,0,1],
+    [0,0,0,0,1,0,0,1,0,0,0,0,1,0,1,0],
+    [1,1,0,1,0,1,1,0,1,0,1,1,0,1,2,1],
+    [1,0,0,1,0,3,0,0,4,0,0,1,0,5,0,4],
+    [0,0,1,0,0,0,0,0,0,0,1,0,0,1,0,0],
+    [6,0,0,5,0,0,4,0,0,7,0,0,5,0,8,0]
+  ],
+  ambient: [
+    [1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0],
+    [0,0,1,0,0,0,1,0,0,0,1,0,0,0,2,0],
+    [1,0,0,0,0,0,4,0,0,0,0,0,3,0,0,0],
+    [1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0],
+    [0,0,0,6,0,0,0,0,5,0,0,0,0,0,7,0]
+  ]
+};
+let pattern = PRESETS.mario.flat();
+let mode = 1;
+const DEFAULT_STATE = {pattern:[...pattern],mode:1,bpm:138,swing:.04,cutoff:.72,reso:.25,drive:1.2,delay:.18};
+function saveState(){
+  if(!window.hatchWidget?.setState)return;
+  window.hatchWidget.setState({pattern:[...pattern],mode,bpm:+$("bpm").value,swing:+$("swing").value,cutoff:+$("cutoff").value,reso:+$("reso").value,drive:+$("drive").value,delay:+$("delay").value});
+}
+function applyState(state){
+  if(!state||!Array.isArray(state.pattern)||state.pattern.length!==96)return;
+  pattern=[...state.pattern];
+  if(state.mode!==undefined) mode=state.mode;
+  for(const id of ["bpm","swing","cutoff","reso","drive","delay"]) if(state[id]!==undefined) $(id).value=state[id];
+  paintOutputs();paintGrid(-1);
+}
+let wasm, audioCtx, source, gain, rendered, playing=false, startedAt=0, raf=0, renderTimer=0;
+const $ = id => document.getElementById(id);
+const grid = $("grid");
+
+function buildGrid(){
+  grid.innerHTML = "";
+  LANES.forEach((name,lane)=>{
+    const row=document.createElement("div"); row.className="row";
+    const label=document.createElement("div"); label.className="lane"; label.textContent=name; row.appendChild(label);
+    for(let step=0;step<16;step++){
+      const b=document.createElement("button"); b.className="cell"; b.dataset.lane=lane; b.dataset.step=step;
+      b.setAttribute("aria-label", `${name} step ${step+1}`);
+      b.addEventListener("click",()=>editCell(lane,step,false));
+      b.addEventListener("contextmenu",e=>{e.preventDefault();editCell(lane,step,true)});
+      row.appendChild(b);
+    }
+    grid.appendChild(row);
+  });
+  paintGrid(-1);
+}
+function paintGrid(currentStep){
+  document.querySelectorAll(".cell").forEach(cell=>{
+    const lane=+cell.dataset.lane, step=+cell.dataset.step, v=pattern[lane*16+step];
+    cell.classList.toggle("on",v>0);
+    cell.classList.toggle("playing",step===currentStep);
+    cell.textContent = v>0 && lane>=3 ? v : (lane===2 && v===2 ? "O" : "");
+    cell.style.opacity = v>0 && lane>=3 ? String(.55+v*.055) : "1";
+  });
+}
+function editCell(lane,step,clear){
+  const i=lane*16+step;
+  if(clear) pattern[i]=0;
+  else if(lane===2) pattern[i]=(pattern[i]+1)%3;
+  else if(lane>=3 && lane!==4) pattern[i]=(pattern[i]+1)%9;
+  else pattern[i]=pattern[i]?0:1;
+  document.querySelectorAll(".preset").forEach(b=>b.classList.remove("active"));
+  paintGrid(-1); saveState(); scheduleRender();
+}
+function params(){
+  const cutoff = Math.round(120 * Math.pow(110, +$("cutoff").value));
+  return {
+    bpm:+$("bpm").value, swing:+$("swing").value, cutoff,
+    reso:+$("reso").value, drive:+$("drive").value, delay:+$("delay").value
+  };
+}
+function paintOutputs(){
+  const p=params();
+  $("bpmOut").textContent=p.bpm+" BPM";
+  $("swingOut").textContent=Math.round(p.swing*100)+"%";
+  $("cutoffOut").textContent=p.cutoff.toLocaleString()+" Hz";
+  $("resoOut").textContent=p.reso.toFixed(2);
+  $("driveOut").textContent=p.drive.toFixed(1)+"×";
+  $("delayOut").textContent=Math.round(p.delay*100)+"%";
+}
+async function loadWasm(){
+  const bytes=Uint8Array.from(atob(WASM_B64),c=>c.charCodeAt(0));
+  $("wasmSize").textContent=(bytes.length/1024).toFixed(1)+" KB";
+  const {instance}=await WebAssembly.instantiate(bytes,{});
+  wasm=instance.exports; wasm.__wasm_call_ctors?.();
+}
+function renderPCM(bars=4,sampleRate=48000){
+  const p=params();
+  const frames=Math.floor(sampleRate*60/p.bpm/4*16*bars);
+  const outPtr=wasm.blood_alloc(frames*2*4,16)>>>0;
+  const patPtr=wasm.blood_alloc(96,16)>>>0;
+  if(!outPtr||!patPtr) throw new Error("Blood allocation failed");
+  new Uint8Array(wasm.memory.buffer,patPtr,96).set(pattern);
+  const t0=performance.now();
+  const got=wasm.render(outPtr,frames*2,patPtr,96,sampleRate,p.bpm,bars,p.swing,p.cutoff,p.reso,p.drive,p.delay,mode,12345)>>>0;
+  const ms=performance.now()-t0;
+  const pcm=new Float32Array(wasm.memory.buffer,outPtr,got*2).slice();
+  wasm.blood_free(outPtr,frames*2*4); wasm.blood_free(patPtr,96);
+  let peak=0,sum=0; for(const x of pcm){peak=Math.max(peak,Math.abs(x));sum+=x*x}
+  return {pcm,frames:got,sampleRate,ms,peak,rms:Math.sqrt(sum/Math.max(1,pcm.length)),bars};
+}
+function showStats(r,label="4 bars"){
+  const seconds=r.frames/r.sampleRate;
+  const x=seconds/(r.ms/1000);
+  $("stats").innerHTML=`Blood rendered <b>${label}</b> (${seconds.toFixed(2)}s stereo) in <b>${r.ms.toFixed(1)} ms</b><br>${x.toFixed(0)}× realtime · peak ${r.peak.toFixed(2)} · RMS ${r.rms.toFixed(3)}`;
+}
+function drawWave(pcm){
+  const c=$("wave"),ctx=c.getContext("2d"),w=c.width,h=c.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle="rgba(255,255,255,.08)";
+  for(let i=1;i<16;i++){ctx.beginPath();ctx.moveTo(w*i/16,0);ctx.lineTo(w*i/16,h);ctx.stroke()}
+  const frames=pcm.length/2, per=Math.max(1,Math.floor(frames/w));
+  ctx.fillStyle="#e63b4e";
+  for(let x=0;x<w;x++){
+    let lo=1,hi=-1;
+    for(let j=0;j<per;j+=Math.max(1,Math.floor(per/24))){
+      const v=pcm[Math.min(frames-1,x*per+j)*2]; lo=Math.min(lo,v);hi=Math.max(hi,v);
+    }
+    const y1=(1-hi)*h/2,y2=(1-lo)*h/2;
+    ctx.fillRect(x,y1,1,Math.max(1,y2-y1));
+  }
+}
+function refresh(){
+  if(!wasm)return;
+  rendered=renderPCM(4,audioCtx?.sampleRate||48000);
+  showStats(rendered); drawWave(rendered.pcm);
+  if(playing) restartAtSameOffset();
+}
+function scheduleRender(){clearTimeout(renderTimer);renderTimer=setTimeout(refresh,90)}
+function makeSource(offset=0){
+  const buffer=audioCtx.createBuffer(2,rendered.frames,rendered.sampleRate);
+  const l=buffer.getChannelData(0),r=buffer.getChannelData(1);
+  for(let i=0;i<rendered.frames;i++){l[i]=rendered.pcm[i*2];r[i]=rendered.pcm[i*2+1]}
+  const src=audioCtx.createBufferSource(); src.buffer=buffer; src.loop=true;
+  const g=audioCtx.createGain(); g.gain.value=.9;
+  src.connect(g).connect(audioCtx.destination);
+  src.start(0,offset%buffer.duration);
+  return {src,g,buffer};
+}
+function restartAtSameOffset(){
+  const now=audioCtx.currentTime;
+  const oldDuration=source?.buffer.duration||rendered.frames/rendered.sampleRate;
+  const offset=(now-startedAt)%oldDuration;
+  const old=source,oldGain=gain;
+  const next=makeSource(offset); source=next.src;gain=next.g;startedAt=now-offset;
+  if(old){oldGain.gain.setTargetAtTime(0,now,.015);old.stop(now+.08)}
+}
+async function togglePlay(){
+  if(!audioCtx){audioCtx=new (window.AudioContext||window.webkitAudioContext)();refresh()}
+  await audioCtx.resume();
+  if(playing){
+    playing=false;$("play").textContent="Play";cancelAnimationFrame(raf);paintGrid(-1);
+    if(source){gain.gain.setTargetAtTime(0,audioCtx.currentTime,.02);source.stop(audioCtx.currentTime+.09);source=null}
+    return;
+  }
+  if(!rendered || rendered.sampleRate!==audioCtx.sampleRate) refresh();
+  const next=makeSource(0);source=next.src;gain=next.g;startedAt=audioCtx.currentTime;playing=true;
+  $("play").textContent="Stop"; tick();
+}
+function tick(){
+  if(!playing)return;
+  const p=params(),stepDur=60/p.bpm/4;
+  const elapsed=(audioCtx.currentTime-startedAt)%(stepDur*64);
+  paintGrid(Math.floor(elapsed/stepDur)%16);
+  raf=requestAnimationFrame(tick);
+}
+function downloadWav(){
+  if(!rendered)refresh();
+  const {pcm,sampleRate}=rendered,buf=new ArrayBuffer(44+pcm.length*2),v=new DataView(buf);
+  const wstr=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+  wstr(0,"RIFF");v.setUint32(4,36+pcm.length*2,true);wstr(8,"WAVEfmt ");v.setUint32(16,16,true);
+  v.setUint16(20,1,true);v.setUint16(22,2,true);v.setUint32(24,sampleRate,true);v.setUint32(28,sampleRate*4,true);
+  v.setUint16(32,4,true);v.setUint16(34,16,true);wstr(36,"data");v.setUint32(40,pcm.length*2,true);
+  pcm.forEach((x,i)=>v.setInt16(44+i*2,Math.max(-32768,Math.min(32767,Math.round(x*32767))),true));
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([buf],{type:"audio/wav"}));a.download="blood-sequencer.wav";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+function randomize(){
+  const chance=[.32,.16,.55,.48,.18,.34];
+  pattern=Array.from({length:96},(_,i)=>{
+    const lane=Math.floor(i/16),step=i%16;
+    if(lane===0&&(step%4===0))return 1;
+    if(lane===1&&(step===4||step===12))return 1;
+    if(Math.random()>chance[lane])return 0;
+    if(lane===2)return Math.random()<.18?2:1;
+    if(lane===3||lane===5)return 1+Math.floor(Math.random()*8);
+    return 1;
+  });
+  document.querySelectorAll(".preset").forEach(b=>b.classList.remove("active"));
+  paintGrid(-1);saveState();scheduleRender();
+}
+$("play").addEventListener("click",togglePlay);
+$("random").addEventListener("click",randomize);
+$("clear").addEventListener("click",()=>{pattern=Array(96).fill(0);paintGrid(-1);saveState();scheduleRender()});
+$("wav").addEventListener("click",downloadWav);
+$("bench").addEventListener("click",()=>{
+  const r=renderPCM(64,audioCtx?.sampleRate||48000);showStats(r,"64 bars");
+});
+const PRESET_SETTINGS = {
+  mario:{mode:1,bpm:138,swing:.04,cutoff:.72,reso:.25,drive:1.2,delay:.18},
+  house:{mode:0,bpm:122,swing:.12,cutoff:.58,reso:.45,drive:1.6,delay:.32},
+  broken:{mode:0,bpm:128,swing:.18,cutoff:.5,reso:.55,drive:2.2,delay:.38},
+  ambient:{mode:0,bpm:96,swing:.08,cutoff:.42,reso:.3,drive:1.1,delay:.55}
+};
+document.querySelectorAll(".preset").forEach(b=>b.addEventListener("click",()=>{
+  pattern=PRESETS[b.dataset.preset].flat();
+  const st=PRESET_SETTINGS[b.dataset.preset]; mode=st.mode;
+  for(const id of ["bpm","swing","cutoff","reso","drive","delay"]) $(id).value=st[id];
+  paintOutputs();
+  document.querySelectorAll(".preset").forEach(x=>x.classList.toggle("active",x===b));
+  paintGrid(-1);saveState();scheduleRender();
+}));
+["bpm","swing","cutoff","reso","drive","delay"].forEach(id=>$(id).addEventListener("input",()=>{paintOutputs();saveState();scheduleRender()}));
+buildGrid();paintOutputs();
+if(window.hatchWidget?.getState){
+  try{applyState(window.hatchWidget.getState(DEFAULT_STATE))}catch(e){}
+  window.addEventListener("hatch-widget-state",e=>{applyState(e.detail.state);scheduleRender()});
+}
+loadWasm().then(refresh).catch(err=>{$("stats").textContent="Wasm failed to load: "+err.message});
+</script>
+</body>
+</html>
